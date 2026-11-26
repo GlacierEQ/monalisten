@@ -1,125 +1,201 @@
 from __future__ import annotations
 
 import asyncio
-import warnings
-from collections import defaultdict
+from importlib.util import find_spec
 from itertools import chain
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, cast, final
+from urllib.parse import urlsplit
 
-import httpx
 from githubkit import webhooks
-from githubkit.versions.v2022_11_28.webhooks import VALID_EVENT_NAMES
-from httpx_sse import ServerSentEvent, aconnect_sse
 from pydantic import ValidationError
 
+from monalisten._auth import SIG_HEADER, AuthResult, authenticate_payload
+from monalisten._errors import Error, MonalistenPreprocessingError, MonalistenSetupError
+from monalisten._event_namespace import EventNamespace
+from monalisten._namespace import InternalNamespace
+
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Iterable
 
-    from githubkit.versions.v2022_11_28.webhooks import EventNameType, WebhookEvent
-    from typing_extensions import TypeAlias
+    from typing_extensions import ParamSpec
 
-H = TypeVar("H", bound="WebhookEvent")
-Hook: TypeAlias = "Callable[[H], Awaitable[None]]"
-HookTrigger: TypeAlias = 'Literal[EventNameType, "*"]'
+    from monalisten._auth import EventPayload
+    from monalisten._namespace import Hook
 
-GUID_HEADER = "x-github-delivery"
+    P = ParamSpec("P")
+
 EVENT_HEADER = "x-github-event"
-SIG_HEADER = "x-hub-signature-256"
 
 
-class MonalistenError(Exception):
-    """Exception for errors encountered by the Monalisten client."""
+def _require_extra(*, module: str, extra: str) -> None:
+    if find_spec(module) is not None:
+        return
+    msg = (
+        f"the `{module}` module is required for streaming from the set source; "
+        f"install the `{extra}` extra"
+    )
+    raise MonalistenSetupError(msg)
 
 
+@final
 class Monalisten:
     """
-    A Monalisten client streaming events from `source`, optionally secured by the secret
-    `token`. For details on `log_auth_warnings`, see the "Warnings & authentication
-    behavior" section of the documentation.
+    A Monalisten client streaming events from source (`url`),
+    optionally secured by the secret `token`.
     """
 
-    def __init__(
-        self, source: str, *, token: str | None = None, log_auth_warnings: bool = False
-    ) -> None:
-        self._source = source
+    def __init__(self, url: str, *, token: str | None = None) -> None:
+        self._url = url
         self._token = token
-        self._log = log_auth_warnings
-        self._hooks = defaultdict[HookTrigger, list[Hook]](list)
+        self._event = EventNamespace()
+        self._internal = InternalNamespace()
 
-    def _passes_auth(self, event_data: dict[str, Any]) -> bool:
-        if not self._token:
-            if SIG_HEADER in event_data:
-                self._warn(
-                    event_data, f"Received {SIG_HEADER} header, but no token was set"
-                )
-            return True
+    @property
+    def event(self) -> EventNamespace:
+        return self._event
 
-        if not (signature := event_data.get(SIG_HEADER)):
-            self._warn(event_data, f"Missing {SIG_HEADER} header")
+    @property
+    def internal(self) -> InternalNamespace:
+        return self._internal
+
+    @property
+    def url(self) -> str:
+        return self._url
+
+    @property
+    def token(self) -> str | None:
+        return self._token
+
+    async def _raise(
+        self,
+        exc: Exception,
+        payload: EventPayload | None = None,
+        event_name: str | None = None,
+    ) -> None:
+        if payload:
+            event_name = event_name or payload.get(EVENT_HEADER)
+        if not (error_hooks := self.internal["error"]):
+            raise exc
+        await self._dispatch_hooks(
+            payload, event_name, error_hooks, Error(exc, event_name, payload)
+        )
+
+    async def _sanity_check_payload(self, payload: EventPayload) -> bool:
+        if not (event_name := payload.get(EVENT_HEADER)):
+            msg = f"received data is missing the {EVENT_HEADER} header"
+            await self._raise(MonalistenPreprocessingError(msg), payload)
             return False
 
-        if webhooks.verify(self._token, event_data["body"], signature):
-            return True
+        if not ((body := payload.get("body")) and isinstance(body, dict)):
+            msg = "received data doesn't contain a valid JSON object body"
+            await self._raise(MonalistenPreprocessingError(msg), payload, event_name)
+            return False
 
-        self._warn(event_data, f"{SIG_HEADER} header does not match set token")
-        return False
+        return True
 
-    def _warn(self, event_data: dict[str, Any], message: str) -> None:
-        if not self._log:
+    async def _handle_payload(self, payload: EventPayload) -> None:
+        # These are safe to access because of the sanity check
+        event_name, body = payload[EVENT_HEADER], payload["body"]
+
+        hook_kinds = [self.event.any["*"], self.event[event_name]["*"]]
+        if action := body.get("action"):
+            hook_kinds.append(self.event[event_name][action])
+
+        if not (hooks := list(chain.from_iterable(hook_kinds))):
+            # Don't parse an event if nothing will handle it anyway
             return
-        name = event_data.get(EVENT_HEADER, "unknown")
-        guid = event_data.get(GUID_HEADER, "unknown")
-        warnings.warn(f"Event {name} ({guid}): {message}", stacklevel=3)
-
-    def on(self, event: HookTrigger) -> Callable[[Hook[H]], Hook[H]]:
-        """Register the decorated function as a hook for the `event` event."""
-        if event not in VALID_EVENT_NAMES and event != "*":
-            msg = f"Invalid event name: {event!r}"
-            raise MonalistenError(msg)
-
-        def wrapper(hook: Hook[H]) -> Hook[H]:
-            self._hooks[event].append(hook)
-            return hook
-
-        return wrapper
-
-    def _prepare_event_data(self, event: ServerSentEvent) -> dict[str, Any]:
-        return {k.casefold(): v for k, v in event.json().items()}
-
-    async def _handle_event(self, event: ServerSentEvent) -> None:
-        if not (event_data := self._prepare_event_data(event)):
-            return
-
-        if not self._passes_auth(event_data):
-            return
-
-        if not (event_name := event_data.get(EVENT_HEADER)):
-            msg = f"received data is missing the {EVENT_HEADER} header"
-            raise MonalistenError(msg)
-
-        if not (body := event_data.get("body")):
-            msg = "received data doesn't contain a body"
-            raise MonalistenError(msg)
 
         try:
-            webhook_event = cast("WebhookEvent", webhooks.parse_obj(event_name, body))
+            webhook_event = webhooks.parse_obj(event_name, body)
         except ValidationError as pydantic_exc:
             msg = "the received payload could not be parsed as an event"
-            raise MonalistenError(msg) from pydantic_exc
+            exc = MonalistenPreprocessingError(msg)
+            exc.__cause__ = pydantic_exc
+            await self._raise(exc, payload, event_name)
+            return
 
-        coros = (
-            hook(webhook_event)
-            for hook in chain.from_iterable(
-                self._hooks.get(hook_kind, []) for hook_kind in (event_name, "*")
-            )
+        await self._dispatch_hooks(payload, event_name, hooks, webhook_event)
+
+    async def _dispatch_auth_issue(
+        self, payload: EventPayload, auth_result: AuthResult
+    ) -> None:
+        await self._dispatch_hooks(
+            payload, "auth_issue", self.internal["auth_issue"], payload, auth_result
         )
-        await asyncio.gather(*coros)
 
     async def listen(self) -> None:
-        """Start an internal HTTP client and stream events from `source`."""
-        async with (
-            httpx.AsyncClient(timeout=None) as client,
-            aconnect_sse(client, "GET", self._source) as sse,
-        ):
-            async for event in sse.aiter_sse():
-                await self._handle_event(event)
+        """Start streaming events from the specified source (the client's `url`)."""
+        if (split_result := urlsplit(self._url)).scheme in {"redis", "rediss"}:
+            _require_extra(module="redis", extra="redis")
+            from monalisten._redis import (  # noqa: PLC0415
+                aiter_redis_payloads,
+                extract_stream_name,
+            )
+
+            url, stream = extract_stream_name(split_result)
+            payloads = aiter_redis_payloads(url, stream)
+        elif split_result.scheme in {"http", "https"}:
+            _require_extra(module="httpx2", extra="sse")
+            from monalisten._sse import aiter_sse_payloads  # noqa: PLC0415
+
+            payloads = aiter_sse_payloads(self._url)
+        else:
+            msg = f"unsupported URL scheme `{split_result.scheme}`"
+            raise MonalistenSetupError(msg)
+
+        await self._dispatch_hooks(None, "ready", self.internal["ready"])
+        async for payload in payloads:
+            await self._auth_and_handle_payload(payload)
+
+    async def _auth_and_handle_payload(self, payload: EventPayload) -> None:
+        if not await self._sanity_check_payload(payload):
+            return
+        match authenticate_payload(payload, self._token):
+            case AuthResult.OK:
+                await self._handle_payload(payload)
+            case AuthResult.MISMATCH | AuthResult.MISSING as blocking:
+                await self._dispatch_auth_issue(payload, blocking)
+            case AuthResult.UNEXPECTED as nonblocking:
+                await self._dispatch_auth_issue(payload, nonblocking)
+                await self._handle_payload(payload)
+
+    async def dispatch_event(
+        self,
+        event_type: str,
+        body: dict[str, Any],
+        *,
+        headers: dict[str, Any] | None = None,
+    ) -> None:
+        """
+        Dispatch a webhook event directly to registered hooks.
+
+        Useful for testing hooks without a real GitHub webhook or SSE relay.
+        Authentication is skipped by default; set a signature header to test it.
+        """
+        payload = cast(
+            "EventPayload",
+            {EVENT_HEADER: event_type, "body": body}
+            | {k.casefold(): v for k, v in (headers or {}).items()},
+        )
+        if SIG_HEADER in payload:
+            await self._auth_and_handle_payload(payload)
+        elif await self._sanity_check_payload(payload):
+            await self._handle_payload(payload)
+
+    async def _dispatch_hooks(
+        self,
+        payload: EventPayload | None,
+        event_name: str | None,
+        hooks: Iterable[Hook[P]] | None,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> None:
+        if hooks is None:
+            return
+        coros = (h(*args, **kwargs) for h in hooks)
+        excs = await asyncio.gather(*coros, return_exceptions=True)
+        for exc in filter(None, excs):
+            if not isinstance(exc, Exception):
+                # Don't handle non-Exceptions (like SystemExit or KeyboardInterrupt)
+                raise exc
+            await self._raise(exc, payload, event_name)

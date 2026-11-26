@@ -1,7 +1,7 @@
 from typing import cast
 
-from githubkit.versions.v2022_11_28.models import Repository, SimpleUser
 from githubkit.webhooks import sign as ghk_sign
+from githubkit_schemas.latest.models import Repository, SimpleUser
 
 EX_URL = "https://example.com"
 
@@ -50,7 +50,7 @@ DUMMY_REPO = Repository(
     updated_at=None,
     open_issues=0,
     watchers=0,
-    **dict.fromkeys(  # pyright: ignore [reportArgumentType]
+    **dict.fromkeys(  # pyright: ignore[reportArgumentType]
         (
             f"{kind}_url" for kind in (
                 "html", "archive", "assignees", "blobs", "branches", "collaborators",
